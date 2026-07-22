@@ -18,16 +18,15 @@ from discord import app_commands
 import maigret
 import maigret.result
 import maigret.settings
+from maigret.notify import QueryNotifyPrint
+from maigret.result import MaigretCheckStatus
 from maigret.sites import MaigretDatabase
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "maigret", "resources", "data.json")
 
-logging.basicConfig(
-    level=logging.WARNING,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger("maigret-bot")
 
 # ── Discord client ─────────────────────────────────────────────────────────────
@@ -37,77 +36,131 @@ client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
 
 
-# ── Helpers ────────────────────────────────────────────────────────────────────
+# ── Progress notifier ──────────────────────────────────────────────────────────
 
-def _chunk_list(lst: list, size: int):
-    for i in range(0, len(lst), size):
-        yield lst[i : i + size]
+class DiscordProgressNotifier(QueryNotifyPrint):
+    """Hooks into maigret's result callbacks to live-update a Discord embed."""
 
+    UPDATE_EVERY = 30  # edit the embed every N sites (avoids rate limits)
 
-def build_results_embeds(username: str, claimed: list[tuple[str, str]], total_sites: int) -> list[discord.Embed]:
-    """Build one or more Discord embeds from a list of (site_name, url) tuples."""
-    colour = discord.Color.green() if claimed else discord.Color.red()
+    def __init__(self, message: discord.Message, total: int, username: str):
+        super().__init__(silent=True)
+        self.message = message
+        self.total = total
+        self.username = username
+        self.checked = 0
+        self.claimed: list[tuple[str, str]] = []
+        self._loop = asyncio.get_event_loop()
 
-    if not claimed:
-        embed = discord.Embed(
-            title=f"🔍 Maigret — `{username}`",
-            description=f"No accounts found across **{total_sites}** sites.",
-            color=colour,
-        )
-        embed.set_footer(text="Powered by Maigret")
-        return [embed]
+    # Called by maigret for every site result
+    def update(self, result, is_similar=False):
+        self.checked += 1
+        if result.status == MaigretCheckStatus.CLAIMED:
+            url = getattr(result, "site_url_user", "") or ""
+            self.claimed.append((result.site_name, url))
 
-    # Build lines like "[GitHub](https://github.com/user)" or just "SiteName"
-    lines = [
-        f"[{name}]({url})" if url else name
-        for name, url in claimed
-    ]
+        # Edit every N sites, always on the last one
+        if self.checked % self.UPDATE_EVERY == 0 or self.checked == self.total:
+            self._loop.create_task(self._push_update())
 
-    embeds: list[discord.Embed] = []
-    chunks = list(_chunk_list(lines, 20))   # 20 sites per embed field
+    async def _push_update(self):
+        try:
+            await self.message.edit(embed=self._progress_embed())
+        except discord.HTTPException:
+            pass  # ignore transient rate-limit errors
 
-    for idx, chunk in enumerate(chunks):
-        if idx == 0:
-            embed = discord.Embed(
-                title=f"🔍 Maigret — `{username}`",
-                description=(
-                    f"Found **{len(claimed)}** account(s) across **{total_sites}** sites."
-                    + (f" Showing all {len(claimed)}." if len(claimed) <= len(lines) else "")
-                ),
-                color=colour,
-            )
+    def _progress_embed(self, done=False) -> discord.Embed:
+        pct = int((self.checked / self.total) * 100) if self.total else 0
+        filled = int(pct / 5)
+        bar = "█" * filled + "░" * (20 - filled)
+
+        if done:
+            colour = discord.Color.green() if self.claimed else discord.Color.red()
+            title = f"✅ Search complete — `{self.username}`"
         else:
-            embed = discord.Embed(color=colour)
+            colour = discord.Color.yellow()
+            title = f"🔍 Searching — `{self.username}`"
 
+        embed = discord.Embed(title=title, color=colour)
         embed.add_field(
-            name=f"Accounts ({idx * 20 + 1}–{idx * 20 + len(chunk)})",
-            value="\n".join(chunk),
+            name="Progress",
+            value=f"`{bar}` **{pct}%**\nChecked **{self.checked:,}** / **{self.total:,}** sites",
             inline=False,
         )
 
-        if idx == len(chunks) - 1:
+        found_count = len(self.claimed)
+        if found_count:
+            # Show up to last 10 finds during search, all at the end
+            preview = self.claimed if done else self.claimed[-10:]
+            lines = [f"[{name}]({url})" if url else name for name, url in preview]
+            label = (
+                f"Found {found_count} account(s)"
+                if done
+                else f"Found so far ({found_count}) — last {len(preview)}"
+            )
+            embed.add_field(name=label, value="\n".join(lines), inline=False)
+        elif done:
+            embed.add_field(name="Result", value="No accounts found.", inline=False)
+
+        if not done:
+            embed.set_footer(text="Updates every 30 sites · Results shown when complete")
+        else:
             embed.set_footer(text="Powered by Maigret")
 
-        embeds.append(embed)
+        return embed
 
-    # Discord allows max 10 embeds per message
-    return embeds[:10]
+    def final_embeds(self) -> list[discord.Embed]:
+        """Build paginated final result embeds (all claimed sites)."""
+        if not self.claimed:
+            return [self._progress_embed(done=True)]
+
+        embeds = []
+        chunk_size = 20
+        chunks = [self.claimed[i:i+chunk_size] for i in range(0, len(self.claimed), chunk_size)]
+
+        for idx, chunk in enumerate(chunks):
+            if idx == 0:
+                embed = self._progress_embed(done=True)
+                # Replace the partial "found so far" field with the full first page
+                embed.clear_fields()
+                pct = int((self.checked / self.total) * 100) if self.total else 0
+                filled = int(pct / 5)
+                bar = "█" * filled + "░" * (20 - filled)
+                embed.add_field(
+                    name="Progress",
+                    value=f"`{bar}` **{pct}%**\nChecked **{self.checked:,}** / **{self.total:,}** sites",
+                    inline=False,
+                )
+            else:
+                embed = discord.Embed(color=discord.Color.green())
+
+            lines = [f"[{name}]({url})" if url else name for name, url in chunk]
+            label = f"Accounts ({idx*chunk_size + 1}–{idx*chunk_size + len(chunk)}) of {len(self.claimed)}"
+            embed.add_field(name=label, value="\n".join(lines), inline=False)
+
+            if idx == len(chunks) - 1:
+                embed.set_footer(text="Powered by Maigret")
+
+            embeds.append(embed)
+
+        return embeds[:10]  # Discord max 10 embeds per message
 
 
-async def run_search(username: str, top_sites: int, tags: list[str]) -> list[tuple[str, str]]:
-    """Run maigret search and return list of (site_name, url) for claimed profiles."""
-    settings = maigret.settings.Settings()
-    settings.load()
+# ── Search runner ──────────────────────────────────────────────────────────────
 
+async def run_search(username: str, top_sites: int, tags: list[str], notifier):
     db = MaigretDatabase().load_from_path(DB_PATH)
     site_dict = db.ranked_sites_dict(
         top=top_sites,
-        tags=tags if tags else [],
+        tags=tags,
         disabled=False,
         id_type="username",
     )
 
-    results = await maigret.search(
+    settings = maigret.settings.Settings()
+    settings.load()
+
+    await maigret.search(
         username=username,
         site_dict=site_dict,
         timeout=30,
@@ -116,16 +169,10 @@ async def run_search(username: str, top_sites: int, tags: list[str]) -> list[tup
         is_parsing_enabled=True,
         recursive_search_enabled=True,
         no_progressbar=True,
+        query_notify=notifier,
     )
 
-    claimed = []
-    for site_name, site_data in results.items():
-        status = site_data.get("status")
-        if status and status.status == maigret.result.MaigretCheckStatus.CLAIMED:
-            url = site_data.get("url_user", "")
-            claimed.append((site_name, url))
-
-    return claimed, len(site_dict)
+    return len(site_dict)
 
 
 # ── Commands ───────────────────────────────────────────────────────────────────
@@ -145,15 +192,55 @@ async def search_command(
     top_sites = max(1, min(top_sites, 3000))
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
 
-    await interaction.response.defer(thinking=True)
+    await interaction.response.defer(thinking=False)
+
+    # Send initial "starting" embed so we have a message to edit
+    initial_embed = discord.Embed(
+        title=f"🔍 Starting search — `{username}`",
+        description=f"Loading site database and queuing **{top_sites:,}** sites…",
+        color=discord.Color.yellow(),
+    )
+    msg = await interaction.followup.send(embed=initial_embed, wait=True)
 
     try:
-        claimed, total_sites = await run_search(username, top_sites, tag_list)
-        embeds = build_results_embeds(username, claimed, total_sites)
-        await interaction.followup.send(embeds=embeds)
+        # Count total sites first so the notifier knows the denominator
+        db = MaigretDatabase().load_from_path(DB_PATH)
+        site_dict = db.ranked_sites_dict(
+            top=top_sites, tags=tag_list, disabled=False, id_type="username"
+        )
+        total = len(site_dict)
+
+        notifier = DiscordProgressNotifier(msg, total, username)
+
+        settings = maigret.settings.Settings()
+        settings.load()
+
+        await maigret.search(
+            username=username,
+            site_dict=site_dict,
+            timeout=30,
+            logger=logger,
+            id_type="username",
+            is_parsing_enabled=True,
+            recursive_search_enabled=True,
+            no_progressbar=True,
+            query_notify=notifier,
+        )
+
+        # Final edit with all results
+        final = notifier.final_embeds()
+        await msg.edit(embed=final[0])
+        for extra in final[1:]:
+            await interaction.followup.send(embed=extra)
+
     except Exception as exc:
         logger.exception("Search failed for %s", username)
-        await interaction.followup.send(f"❌ Search failed: {exc}")
+        err_embed = discord.Embed(
+            title="❌ Search failed",
+            description=str(exc),
+            color=discord.Color.red(),
+        )
+        await msg.edit(embed=err_embed)
 
 
 @tree.command(name="ping", description="Check if the bot is online")
@@ -167,7 +254,6 @@ async def ping_command(interaction: discord.Interaction):
 async def on_ready():
     await tree.sync()
     print(f"✅ Logged in as {client.user} (ID: {client.user.id})")
-    print(f"   Slash commands synced to Discord.")
 
 
 # ── Health-check server (keeps Render free web service alive) ──────────────────
@@ -183,7 +269,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, *args):
-        pass  # silence access logs
+        pass
 
 
 def _run_health_server():
@@ -198,7 +284,5 @@ if __name__ == "__main__":
     if not token:
         raise SystemExit("❌  DISCORD_BOT_TOKEN environment variable is not set.")
 
-    # Start health-check server in background thread
     threading.Thread(target=_run_health_server, daemon=True).start()
-
     client.run(token, log_handler=None)
