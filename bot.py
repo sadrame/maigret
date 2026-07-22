@@ -9,6 +9,8 @@ Required env vars:
 import asyncio
 import logging
 import os
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import discord
 from discord import app_commands
@@ -168,10 +170,31 @@ async def on_ready():
     print(f"   Slash commands synced to Discord.")
 
 
+# ── Health-check server (keeps Render free web service alive) ──────────────────
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, *args):
+        pass  # silence access logs
+
+
+def _run_health_server():
+    port = int(os.environ.get("PORT", 8080))
+    HTTPServer(("0.0.0.0", port), _HealthHandler).serve_forever()
+
+
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     token = os.environ.get("DISCORD_BOT_TOKEN")
     if not token:
         raise SystemExit("❌  DISCORD_BOT_TOKEN environment variable is not set.")
+
+    # Start health-check server in background thread
+    threading.Thread(target=_run_health_server, daemon=True).start()
+
     client.run(token, log_handler=None)

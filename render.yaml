@@ -1,9 +1,10 @@
 services:
-  - type: worker
+  - type: web
     name: maigret-discord-bot
     runtime: python
     buildCommand: pip install -e . && pip install discord.py
     startCommand: python bot.py
+    healthCheckPath: /
     envVars:
       - key: DISCORD_BOT_TOKEN
         sync: false        # Render will prompt you to enter this value
